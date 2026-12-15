@@ -1,0 +1,10 @@
+# wrangler local state (wrangler dev / local D1) and local secrets
+.wrangler/
+.dev.vars
+
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

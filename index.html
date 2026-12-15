@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daily Racer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  body { margin: 0; background: #000; color: #fff; font: 12px "Press Start 2P", monospace; text-align: center; touch-action: none; }
+  header { padding: 10px 8px; display: flex; gap: 20px; justify-content: center; align-items: center; flex-wrap: wrap; color: #ffd800; text-shadow: 2px 2px #c00; }
+  header b { color: #fff; text-shadow: 2px 2px #06c; }
+  #screen { position: relative; margin: 0 auto; }
+  #screen::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(#0000 0 2px, #0003 2px 3px); } /* scanlines */
+  canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+  #done { position: fixed; inset: 0; display: none; place-items: center; background: #000b; }
+  #done > div { background: #000; border: 4px solid #ffd800; padding: 20px; width: min(440px, 92vw); max-height: 90vh; overflow: auto; box-sizing: border-box; }
+  #done h2 { color: #ffd800; font-size: 16px; line-height: 1.6; text-shadow: 2px 2px #c00; }
+  #medals { line-height: 1.8; }
+  button { font: inherit; padding: 10px 14px; margin: 6px; border: 3px solid #fff; background: #c00; color: #fff; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #ffd800; }
+  header button { padding: 4px 8px; margin: 0; }
+  input { font: inherit; padding: 8px; width: 11em; border: 3px solid #fff; background: #111; color: #fff; }
+  [role=tab] { background: #222; margin: 2px; }
+  [role=tab][aria-selected=true] { background: #c00; }
+  #board { list-style: none; padding: 0; margin: 10px 0; text-align: left; line-height: 2.2; }
+  #board li { display: flex; gap: 8px; align-items: center; }
+  #board .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #board .me { color: #ffd800; }
+  #board button { padding: 2px 6px; margin: 0; border-width: 2px; }
+  #msg { color: #9cf; line-height: 1.6; }
+  p.help { color: #9cf; line-height: 1.8; margin: 8px; }
+</style>
+</head>
+<body>
+<header><b id="day"></b><span>LAP <span id="lap"></span>/3</span><span id="time">0:00.000</span><span>BEST <span id="best">—</span></span><button id="mute">SOUND ON</button></header>
+<div id="screen"><canvas id="c" width="320" height="200" aria-label="Race view"></canvas></div>
+<p class="help">ARROWS/WASD DRIVE · R RESTART · M MUTE · TOUCH: HOLD LEFT/RIGHT TO STEER, MIDDLE TO BRAKE</p>
+<div id="done" role="dialog" aria-modal="true" aria-labelledby="result"><div>
+  <h2 id="result"></h2>
+  <p id="medals"></p>
+  <form id="nameForm" hidden><label for="name">NAME </label><input id="name" maxlength="16" autocomplete="nickname"> <button>POST</button></form>
+  <div id="boards" hidden>
+    <div role="tablist"><button role="tab" id="tabG" aria-selected="true">GLOBAL</button><button role="tab" id="tabF" aria-selected="false">FRIENDS</button></div>
+    <ul id="board"></ul>
+  </div>
+  <p id="msg" role="status"></p>
+  <button id="share">SHARE</button><button id="retry">RETRY (R)</button>
+</div></div>
+<script type="module">
+import { makeTrack, makeScenery, seedFor } from "./track.js";
+import { offset, toCam, clipNear, project } from "./view.js";
+import { DT, W, newRace, step, code, encodeInputs, replay, bot, medals } from "./sim.js";
+
+const K = 7, SW = 320, SH = 200;
+const PROD_API = ""; // set after `npx wrangler deploy`, e.g. "https://daily-racer.<account>.workers.dev"
+const API = ["localhost", "127.0.0.1"].includes(location.hostname) ? "http://localhost:8787" : PROD_API;
+const d = new Date(), date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const dayNum = Math.round((new Date(date) - new Date("2026-12-15")) / 864e5) + 1;
+const seed = seedFor(date), pts = makeTrack(seed), N = pts.length, scenery = makeScenery(seed, pts);
+const $ = (id) => document.getElementById(id);
+const fmt = (f) => { const t = f * DT; return `${Math.floor(t / 60)}:${(t % 60).toFixed(3).padStart(6, "0")}`; };
+const load = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const loadJSON = (k, dflt) => { try { return JSON.parse(load(k)) ?? dflt; } catch { return dflt; } };
+
+// identity: public id + secret, no login; friends = pids added by opening their links
+let pid = load("pid"), secret = load("secret");
+if (!pid && crypto.randomUUID) { pid = crypto.randomUUID(); secret = crypto.randomUUID(); save("pid", pid); save("secret", secret); }
+const friends = loadJSON("friends", []);
+let best = loadJSON(`best-${date}`, null);
+if (!best?.inputs) best = null;
+let runId = load(`run-${date}`);
+
+// medals: from a bot driving today's track
+const botRun = replay(pts, bot(pts), false), medal = botRun.finished ? medals(botRun.frames) : null;
+const medalFor = (f) => !medal ? "" : f <= medal.gold ? "🥇" : f <= medal.silver ? "🥈" : f <= medal.bronze ? "🥉" : "";
+
+// ghosts: own best (blue) and a friend from ?r=<runId> (green)
+const ghostFrom = (inputs, color, name) => { const g = replay(pts, inputs); return g?.finished ? { ...g, color, name } : null; };
+let own = best && ghostFrom(best.inputs, "#3d8bff", "BEST"), friend = null;
+const rid = new URLSearchParams(location.search).get("r");
+if (rid && API) {
+  fetch(`${API}/runs/${encodeURIComponent(rid)}`).then((r) => (r.ok ? r.json() : null)).then((run) => {
+    if (!run) return flash("GHOST NOT FOUND", "#f44");
+    if (run.date !== date) return flash("GHOST IS FROM ANOTHER DAY", "#f44");
+    friend = ghostFrom(run.inputs, "#2fd16b", run.name.toUpperCase());
+    if (run.pid !== pid && !friends.includes(run.pid)) { friends.push(run.pid); save("friends", JSON.stringify(friends)); }
+  }).catch(() => {});
+}
+
+$("day").textContent = `DAILY RACER #${dayNum}`;
+$("best").textContent = best ? fmt(best.frames) : "—";
+
+const cv = $("c"), ctx = cv.getContext("2d");
+function resize() {
+  const s = Math.min(innerWidth / SW, (innerHeight - 120) / SH);
+  $("screen").style.width = SW * s + "px"; $("screen").style.height = SH * s + "px";
+}
+addEventListener("resize", resize); resize();
+
+// sound: all generated, no files; AudioContext starts on the first key/tap
+let ac, eng, engGain, muted = load("muted") === "1";
+function audio() {
+  if (ac) return;
+  try {
+    ac = new AudioContext();
+    eng = ac.createOscillator(); eng.type = "sawtooth";
+    const lp = ac.createBiquadFilter(); lp.frequency.value = 700;
+    engGain = ac.createGain(); engGain.gain.value = 0;
+    eng.connect(lp).connect(engGain).connect(ac.destination); eng.start();
+  } catch {}
+}
+function beep(freq, dur = 0.12, when = 0) {
+  if (!ac || muted) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + when;
+  o.type = "square"; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur);
+}
+function setMute(m) { muted = m; save("muted", m ? "1" : "0"); $("mute").textContent = m ? "SOUND OFF" : "SOUND ON"; }
+setMute(muted);
+$("mute").onclick = () => { audio(); setMute(!muted); $("mute").blur(); };
+
+let race, codes, mode, cdStart, cdShown, goUntil = 0, acc = 0, msg = null;
+const cam = { x: 0, y: 0, a: 0, h: 30, f: 160, cx: SW / 2, hy: 80, back: 70 };
+const flash = (text, color) => { msg = { text, color, until: performance.now() + 1500 }; };
+function reset() {
+  race = newRace(pts); codes = []; mode = "countdown"; cdStart = performance.now(); cdShown = 4; acc = 0;
+  cam.a = race.car.a;
+  $("done").style.display = "none";
+}
+reset();
+
+const keys = new Set(), touches = new Map();
+addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  audio();
+  if (e.key.startsWith("Arrow")) e.preventDefault();
+  const k = e.key.toLowerCase();
+  if (k === "r") reset(); else if (k === "m") setMute(!muted); else keys.add(k);
+});
+addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+const zone = (e) => { const r = cv.getBoundingClientRect(), f = (e.clientX - r.left) / r.width; return f < 1 / 3 ? -1 : f > 2 / 3 ? 1 : 0; };
+cv.addEventListener("pointerdown", (e) => { audio(); cv.setPointerCapture(e.pointerId); touches.set(e.pointerId, zone(e)); });
+cv.addEventListener("pointermove", (e) => touches.has(e.pointerId) && touches.set(e.pointerId, zone(e)));
+for (const ev of ["pointerup", "pointercancel"]) cv.addEventListener(ev, (e) => touches.delete(e.pointerId));
+
+function input() {
+  const k = (...ks) => ks.some((x) => keys.has(x)), t = [...touches.values()];
+  return {
+    gas: k("arrowup", "w") || t.some((z) => z !== 0),
+    brake: k("arrowdown", "s") || t.includes(0),
+    steer: (k("arrowright", "d") || t.includes(1)) - (k("arrowleft", "a") || t.includes(-1)),
+  };
+}
+
+// one fixed 1/60 s frame of racing; the recorded inputs replay this exact run
+function tick() {
+  const inp = input(), lap = race.lap, k = race.splits.length;
+  codes.push(code(inp)); step(race, pts, inp);
+  if (race.splits.length > k) {
+    beep(1200, 0.06);
+    const g = own?.splits[k];
+    if (g != null) { const dl = (race.frame - g) * DT; flash(`${dl < 0 ? "-" : "+"}${Math.abs(dl).toFixed(2)}`, dl < 0 ? "#3f3" : "#f44"); }
+  }
+  if (race.finished) finish();
+  else if (race.lap > lap) { beep(660, 0.1); beep(990, 0.15, 0.1); }
+}
+
+function finish() {
+  mode = "done";
+  [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.2, i * 0.12));
+  const frames = race.frame, isBest = !best || frames < best.frames;
+  if (isBest) {
+    best = { inputs: encodeInputs(codes), frames };
+    save(`best-${date}`, JSON.stringify(best));
+    own = ghostFrom(best.inputs, "#3d8bff", "BEST");
+  }
+  $("best").textContent = fmt(best.frames);
+  $("result").textContent = `${fmt(frames)} ${medalFor(frames)}${isBest ? " NEW BEST!" : ""}`;
+  $("medals").textContent = medal ? `🥇${fmt(medal.gold)} 🥈${fmt(medal.silver)} 🥉${fmt(medal.bronze)}` : "";
+  $("msg").textContent = "";
+  $("done").style.display = "grid";
+  $("retry").focus();
+  post();
+}
+
+// leaderboard: post today's best (server re-simulates it), then show the boards
+async function post() {
+  if (!API || !pid || !best) return;
+  const name = load("name");
+  if (!name) { $("nameForm").hidden = false; return showBoard(); }
+  if (load(`posted-${date}`) !== String(best.frames)) {
+    try {
+      const r = await fetch(`${API}/runs`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date, pid, secret, name, inputs: best.inputs }) });
+      const j = await r.json();
+      if (r.ok) { runId = j.id; save(`run-${date}`, j.id); save(`posted-${date}`, String(best.frames)); }
+      else $("msg").textContent = `COULDN'T POST: ${String(j.error || r.status).toUpperCase()}`;
+    } catch { $("msg").textContent = "OFFLINE: YOUR TIME POSTS NEXT FINISH"; }
+  }
+  showBoard();
+}
+$("nameForm").onsubmit = (e) => {
+  e.preventDefault();
+  const n = $("name").value.trim();
+  if (!/^[A-Za-z0-9 _-]{1,16}$/.test(n)) { $("msg").textContent = "NAME: LETTERS, NUMBERS, SPACE, _ OR -"; return; }
+  save("name", n); $("nameForm").hidden = true; $("msg").textContent = ""; post();
+};
+
+let board = null, tab = "top";
+async function showBoard() {
+  try {
+    const q = new URLSearchParams({ date, me: pid || "", friends: friends.join(",") });
+    board = await (await fetch(`${API}/board?${q}`)).json();
+    $("boards").hidden = false; renderBoard();
+  } catch {}
+}
+function renderBoard() {
+  $("tabG").setAttribute("aria-selected", tab === "top"); $("tabF").setAttribute("aria-selected", tab === "friends");
+  const rows = board?.[tab] || [];
+  $("board").replaceChildren(...rows.map((r) => {
+    const li = document.createElement("li"), nm = document.createElement("span");
+    nm.className = "name"; nm.textContent = `${r.rank}. ${r.name}`;
+    li.append(nm, fmt(r.frames));
+    if (r.pid === pid) li.className = "me";
+    else {
+      const b = document.createElement("button");
+      b.textContent = "👻"; b.ariaLabel = `Race ${r.name}'s ghost`;
+      b.onclick = () => { location.search = `?r=${r.id}`; };
+      li.append(b);
+    }
+    return li;
+  }));
+  if (!rows.length) $("board").textContent = tab === "top" ? "NO TIMES YET" : "OPEN A FRIEND'S SHARE LINK TO ADD THEM";
+}
+$("tabG").onclick = () => { tab = "top"; renderBoard(); };
+$("tabF").onclick = () => { tab = "friends"; renderBoard(); };
+
+$("retry").onclick = reset;
+$("share").onclick = async () => {
+  const url = `${location.origin}${location.pathname}${runId ? `?r=${runId}` : ""}`;
+  const text = `Daily Racer #${dayNum} 🏁 ${fmt(best.frames)} ${medalFor(best.frames)}\n${runId ? "Race my ghost: " : ""}${url}`;
+  try {
+    if (navigator.share) await navigator.share({ text });
+    else { await navigator.clipboard.writeText(text); $("msg").textContent = "COPIED!"; }
+  } catch {}
+};
+
+// Road strips, left to right: kerb | road | kerb, plus a thin center dash.
+const [L2, L1, R1, R2, D1, D2] = [-W / 2 - K, -W / 2, W / 2, W / 2 + K, -1.5, 1.5].map((o) => offset(pts, o));
+const minimap = new Path2D();
+pts.forEach(([x, y], i) => (i ? minimap.lineTo(x, y) : minimap.moveTo(x, y)));
+minimap.closePath();
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+function quad(A, B, i, color) {
+  const j = (i + 1) % N;
+  const poly = clipNear([A[i], A[j], B[j], B[i]].map((p) => toCam(p, cam)), 1);
+  if (poly.length < 3) return;
+  ctx.fillStyle = color; ctx.beginPath();
+  poly.forEach((p) => ctx.lineTo(...project(p, cam)));
+  ctx.fill();
+}
+
+// Yellow gate over checkpoint i: two posts at the kerb edges and a banner on top.
+function gate(i) {
+  const a = toCam(L2[i], cam), b = toCam(R2[i], cam);
+  if (a.z < 2 || b.z < 2) return;
+  const [ax, ay] = project(a, cam), [bx, by] = project(b, cam), ha = (28 * cam.f) / a.z, hb = (28 * cam.f) / b.z;
+  ctx.fillStyle = "#ffd800";
+  ctx.fillRect(ax - ha / 14, ay - ha, ha / 7, ha); ctx.fillRect(bx - hb / 14, by - hb, hb / 7, hb);
+  ctx.beginPath(); ctx.moveTo(ax, ay - ha); ctx.lineTo(bx, by - hb); ctx.lineTo(bx, by - hb * 0.75); ctx.lineTo(ax, ay - ha * 0.75); ctx.fill();
+}
+
+// Car sprite at ground point (sx, sy); s = 1 at the usual chase distance.
+function drawCar(sx, sy, s, body, alpha = 1, lean = 0, tag = null) {
+  ctx.globalAlpha = alpha;
+  const r = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(Math.round(sx + x * s), Math.round(sy + y * s), Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s))); };
+  r(-15, -7, 30, 3, "#0004");
+  r(-16, -8, 6, 8, "#111"); r(10, -8, 6, 8, "#111");
+  r(-13, -11, 26, 9, body); r(-13, -3, 26, 3, "#0006");
+  r(-9 + lean, -17, 18, 6, body); r(-7 + lean, -16, 14, 4, "#7fd4ff");
+  r(-12, -9, 5, 2, "#ffe14a"); r(7, -9, 5, 2, "#ffe14a");
+  r(-14, -13, 28, 2, "#222");
+  if (tag) text(tag, sx, sy - 20 * s, 8, body);
+  ctx.globalAlpha = 1;
+}
+
+// Roadside billboard at ground point (x, y); u = screen pixels per world unit.
+function drawScenery(o, x, y, u) {
+  const tri = (bx, by, w, h, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(bx - w / 2, by); ctx.lineTo(bx + w / 2, by); ctx.lineTo(bx, by - h); ctx.fill(); };
+  if (o.kind === "tree") {
+    ctx.fillStyle = "#6b3d1f"; ctx.fillRect(x - 1.5 * u, y - 8 * u, 3 * u, 8 * u);
+    ["#1f7a2a", "#239030", "#2aa838"].forEach((c, k) => tri(x, y - (6 + 7 * k) * u, (16 - 4 * k) * u, 12 * u, c));
+  } else if (o.kind === "bush") {
+    ctx.fillStyle = "#2a8a32"; ctx.fillRect(x - 6 * u, y - 5 * u, 12 * u, 5 * u);
+    ctx.fillStyle = "#36a83e"; ctx.fillRect(x - 4 * u, y - 7 * u, 8 * u, 2 * u);
+  } else {
+    ctx.fillStyle = "#555"; ctx.fillRect(x - 0.7 * u, y - 10 * u, 1.4 * u, 10 * u);
+    ctx.fillStyle = "#ffd800"; ctx.fillRect(x - 8 * u, y - 17 * u, 16 * u, 8 * u);
+    ctx.fillStyle = "#111";
+    for (const off of [-3.5, 2.5]) { // two chevrons pointing the way the road turns
+      const c = x + off * u, p = [[-2, -16], [2, -13], [-2, -10], [-0.5, -13]];
+      ctx.beginPath(); p.forEach(([px, py]) => ctx.lineTo(c + px * o.dir * u, y + py * u)); ctx.fill();
+    }
+  }
+}
+
+function text(t, x, y, size, color, align = "center") {
+  ctx.font = `${size}px "Press Start 2P", monospace`; ctx.textAlign = align;
+  ctx.fillStyle = "#000"; ctx.fillText(t, x + 1, y + 1);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+
+function draw(dt, now) {
+  const car = race.car;
+  // camera trails the car and swings round smoothly
+  cam.a += wrap(car.a - cam.a) * Math.min(1, dt * 6);
+  cam.x = car.x - Math.cos(cam.a) * cam.back; cam.y = car.y - Math.sin(cam.a) * cam.back;
+
+  const sky = ctx.createLinearGradient(0, 0, 0, cam.hy);
+  sky.addColorStop(0, "#1c5fd6"); sky.addColorStop(1, "#8fd3ff");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, SW, cam.hy);
+  // hills and clouds are fixed to compass angles, so they pan as you turn
+  for (let x = 0; x < SW; x += 2) {
+    const th = cam.a + (x - cam.cx) / cam.f;
+    ctx.fillStyle = "#3a7a9a"; ctx.fillRect(x, cam.hy - 14 - 8 * Math.sin(2 * th) - 5 * Math.sin(5 * th + 1), 2, 40);
+    ctx.fillStyle = "#2f8a3a"; ctx.fillRect(x, cam.hy - 6 - 4 * Math.sin(3 * th + 2) - 3 * Math.sin(9 * th), 2, 40);
+  }
+  ctx.fillStyle = "#fff";
+  for (let k = 0; k < 6; k++) {
+    const x = cam.cx + wrap(k * 1.05 + 0.3 - cam.a) * cam.f, y = 12 + (k % 3) * 11;
+    ctx.fillRect(x - 14, y, 28, 5); ctx.fillRect(x - 8, y - 4, 14, 4);
+  }
+  ctx.fillStyle = "#3ca03c"; ctx.fillRect(0, cam.hy, SW, SH - cam.hy);
+
+  // flat, non-crossing track: road pieces never overlap on screen, so no depth sort needed
+  const g = race.cps[race.next]; // next checkpoint: yellow stripe; the rest: faint blue stripe
+  for (let i = 0; i < N; i++) {
+    const band = Math.floor(i / 3) % 2;
+    quad(L2, L1, i, band ? "#fff" : "#e01818");
+    quad(R1, R2, i, band ? "#fff" : "#e01818");
+    quad(L1, R1, i, i < 2 ? (i ? "#111" : "#fff") : i === g ? "#ffd800" : race.cps.includes(i) ? "#5aa8d0" : band ? "#6a6a6a" : "#757575");
+    if (band) quad(D1, D2, i, "#fff");
+  }
+
+  // everything standing up (scenery, gate, ghosts, car) is drawn far to near
+  const sprites = [], nearZ = cam.f / cam.back;
+  const add = (wx, wy, fn) => {
+    const c = toCam([wx, wy], cam);
+    if (c.z < 3 || c.z > 700) return;
+    const [sx, sy] = project(c, cam);
+    if (sx > -60 && sx < SW + 60) sprites.push({ z: c.z, draw: () => fn(sx, sy, cam.f / c.z) });
+  };
+  for (const o of scenery) add(o.x, o.y, (x, y, u) => drawScenery(o, x, y, u));
+  // only every 4th checkpoint (4 per lap, incl. finish) gets a gate, so they don't block the view
+  const gi = race.cps[Math.ceil((race.next + 1) / 4) * 4 - 1];
+  sprites.push({ z: (toCam(L2[gi], cam).z + toCam(R2[gi], cam).z) / 2, draw: () => gate(gi) });
+  for (const gh of [own, friend]) {
+    if (!gh) continue;
+    const st = gh.states[Math.min(race.frame, gh.states.length - 1)];
+    add(st.x, st.y, (x, y, u) => drawCar(x, y, u / nearZ, gh.color, 0.5, 0, gh === friend ? gh.name : null));
+  }
+  const cc = toCam([car.x, car.y], cam), [sx, sy] = project(cc, cam), lean = mode === "racing" ? input().steer * 2 : 0;
+  sprites.push({ z: cc.z, draw: () => drawCar(sx, sy, cam.f / cc.z / nearZ, "#d41c1c", 1, lean) });
+  sprites.sort((p, q) => q.z - p.z).forEach((s) => s.draw());
+
+  // minimap
+  ctx.save(); ctx.translate(SW - 66, 6); ctx.scale(0.06, 0.06);
+  ctx.fillStyle = "#0006"; ctx.fillRect(0, 0, 1000, 1000);
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 40; ctx.stroke(minimap);
+  ctx.fillStyle = "#ffd800"; ctx.fillRect(pts[g][0] - 40, pts[g][1] - 40, 80, 80);
+  for (const gh of [own, friend]) {
+    if (!gh) continue;
+    const st = gh.states[Math.min(race.frame, gh.states.length - 1)];
+    ctx.fillStyle = gh.color; ctx.fillRect(st.x - 40, st.y - 40, 80, 80);
+  }
+  ctx.fillStyle = "#ff3030"; ctx.fillRect(car.x - 50, car.y - 50, 100, 100);
+  ctx.restore();
+
+  // overlays: countdown, medal targets, split deltas
+  if (mode === "countdown") {
+    text(String(cdShown), SW / 2, 70, 32, "#ffd800");
+    if (medal) [["🥇", medal.gold], ["🥈", medal.silver], ["🥉", medal.bronze]].forEach(([e, f], k) => {
+      text(`${e}${fmt(f)}`, 6, 14 + k * 12, 8, "#fff", "left");
+    });
+    if (friend) text(`VS ${friend.name}`, SW / 2, 100, 10, "#2fd16b");
+  } else if (now < goUntil) text("GO!", SW / 2, 70, 32, "#3f3");
+  if (msg && now < msg.until) text(msg.text, SW / 2, 40, 14, msg.color);
+
+  if (eng) {
+    eng.frequency.setTargetAtTime(55 + Math.abs(car.v) * 0.25, ac.currentTime, 0.05);
+    engGain.gain.setTargetAtTime(muted || mode === "done" ? 0 : mode === "racing" ? 0.05 : 0.02, ac.currentTime, 0.1);
+  }
+  $("time").textContent = fmt(race.frame);
+  $("lap").textContent = race.lap;
+}
+
+let last = performance.now();
+requestAnimationFrame(function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  if (mode === "countdown") {
+    const n = 3 - Math.floor((now - cdStart) / 800); // 3, 2, 1 then GO
+    if (n !== cdShown) {
+      cdShown = n;
+      if (n > 0) beep(440, 0.15);
+      else { beep(880, 0.35); mode = "racing"; goUntil = now + 700; }
+    }
+  } else if (mode === "racing") {
+    acc += dt;
+    for (let n = 0; acc >= DT && n < 5 && mode === "racing"; n++) { tick(); acc -= DT; }
+    acc = Math.min(acc, DT); // lag spike: slow down rather than skip frames
+  }
+  draw(dt, now);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>

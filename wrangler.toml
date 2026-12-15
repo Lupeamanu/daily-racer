@@ -1,0 +1,13 @@
+name = "daily-racer"
+main = "worker/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# the site's origin, e.g. "https://<github-user>.github.io"
+ALLOWED_ORIGIN = "https://REPLACE_ME.github.io"
+
+[[d1_databases]]
+binding = "daily_racer"
+database_name = "daily-racer"
+# from `npx wrangler d1 create daily-racer`
+database_id = "189a7361-f00e-43f1-a601-1c99de98bb14"
