@@ -3,8 +3,7 @@ main = "worker/index.js"
 compatibility_date = "2026-12-01"
 
 [vars]
-# the site's origin, e.g. "https://<github-user>.github.io"
-ALLOWED_ORIGIN = "https://REPLACE_ME.github.io"
+ALLOWED_ORIGIN = "https://lupeamanu.github.io/daily-racer/"
 
 [[d1_databases]]
 binding = "daily_racer"
